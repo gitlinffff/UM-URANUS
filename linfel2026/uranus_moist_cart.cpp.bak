@@ -1,0 +1,232 @@
+// C/C++
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
+
+// yaml
+#include <yaml-cpp/yaml.h>
+
+// kintera
+#include <kintera/constants.h>
+
+#include <kintera/kinetics/evolve_implicit.hpp>
+#include <kintera/kinetics/kinetics.hpp>
+#include <kintera/thermo/thermo.hpp>
+
+// snap
+#include <snap/input/command_line.hpp>
+#include <snap/mesh/mesh.hpp>
+
+using namespace snap;
+
+namespace {
+
+std::string input_filename_or_default(CommandLine const* cli) {
+  if (cli != nullptr && cli->input_filename != nullptr) {
+    return cli->input_filename;
+  }
+  return "ura_CH4_H2S_baseline.yaml";
+}
+
+int species_offset(std::vector<std::string> const& species,
+                   std::string const& name) {
+  auto it = std::find(species.begin() + 1, species.end(), name);
+  if (it == species.end()) return -1;
+  return static_cast<int>(it - species.begin()) - 1;
+}
+
+void set_user_output_callback(MeshBlock block,
+                              std::vector<std::string> const& species) {
+  int iCH4 = species_offset(species, "CH4");
+  int iH2S = species_offset(species, "H2S");
+  int iCH4lp = species_offset(species, "CH4(l,p)");
+  int iH2Slp = species_offset(species, "H2S(l,p)");
+  auto peos = block->phydro->peos;
+
+  block->user_output_callback = [=](Variables const& vars) {
+    auto const& w = vars.at("hydro_w");
+    auto zeros = torch::zeros_like(w[IDN]);
+
+    auto ch4_v = iCH4 >= 0 ? w[ICY + iCH4] : zeros;
+    auto h2s_v = iH2S >= 0 ? w[ICY + iH2S] : zeros;
+    auto ch4_p = iCH4lp >= 0 ? w[ICY + iCH4lp] : zeros;
+    auto h2s_p = iH2Slp >= 0 ? w[ICY + iH2Slp] : zeros;
+
+    Variables out;
+    out["temp"] = peos->compute("W->T", {w});
+    out["q_vapor"] = ch4_v + h2s_v;
+    out["q_precip"] = ch4_p + h2s_p;
+    out["q_CH4"] = ch4_v + ch4_p;
+    out["q_H2S"] = h2s_v + h2s_p;
+    return out;
+  };
+}
+
+void initialize_block(MeshBlock block, Variables& vars,
+                      YAML::Node const& config, torch::Device const& device) {
+  auto T0 = config["problem"]["T0"].as<double>();
+  auto P0 = config["problem"]["P0"].as<double>();
+  auto z0 = config["problem"]["z0"].as<double>();
+  auto perturb = config["problem"]["perturb"].as<double>();
+  auto grav = -config["forcing"]["const-gravity"]["grav1"].as<double>();
+
+  auto pcoord = block->pcoord;
+  auto peos = block->phydro->peos;
+  auto modules = block->named_modules();
+  auto thermo_y = std::dynamic_pointer_cast<kintera::ThermoYImpl>(
+      modules["hydro.eos.thermo"]);
+  TORCH_CHECK(thermo_y,
+              "[uranus_moist_cart] hydro.eos.thermo is required for moist EOS");
+
+  kintera::ThermoX thermo_x(thermo_y->options);
+  thermo_x->to(device);
+
+  auto const& species = thermo_y->options->species();
+  int ny = static_cast<int>(species.size()) - 1;
+  int nvar = peos->nvar();
+  int nc1 = pcoord->options->nc1();
+  int nc2 = pcoord->options->nc2();
+  int nc3 = pcoord->options->nc3();
+  int il = pcoord->il();
+  int iu = pcoord->iu();
+
+  auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device);
+  auto w = torch::zeros({nvar, nc3, nc2, nc1}, opts);
+
+  torch::manual_seed(1234 + block->options->layout()->rank());
+  auto eps = perturb * torch::randn({nc3, nc2}, opts);
+  auto temp = T0 * (1.0 + eps);
+  auto pres = P0 * (1.0 + eps);
+  auto xfrac =
+      torch::zeros({nc3, nc2, static_cast<int64_t>(species.size())}, opts);
+
+  for (int n = 1; n <= ny; ++n) {
+    auto xmixr = config["problem"]["x" + species[n]].as<double>(0.);
+    xfrac.select(2, n).fill_(xmixr);
+  }
+  xfrac.select(2, 0) = 1. - xfrac.narrow(-1, 1, ny).sum(-1);
+
+  auto dz0 = pcoord->x1v[iu].item<double>() - z0;
+  thermo_x->extrapolate_dz(
+      temp, pres, xfrac,
+      kintera::ExtrapOptions().dz(dz0).grav(grav).ds_dz(0.).rainout(true));
+
+  for (int i = iu; i >= il; --i) {
+    auto conc = thermo_x->compute("TPX->V", {temp, pres, xfrac});
+    w[IPR].select(2, i).copy_(pres);
+    w[IDN].select(2, i).copy_(thermo_x->compute("V->D", {conc}));
+    w.narrow(0, ICY, ny).select(3, i).copy_(thermo_x->compute("X->Y", {xfrac}));
+
+    if (i > il) {
+      auto dz =
+          pcoord->x1v[i - 1].item<double>() - pcoord->x1v[i].item<double>();
+      thermo_x->extrapolate_dz(
+          temp, pres, xfrac,
+          kintera::ExtrapOptions().dz(dz).grav(grav).ds_dz(0.).rainout(true));
+    }
+  }
+
+  vars["hydro_w"] = w;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  torch::set_num_threads(1);
+  torch::set_num_interop_threads(1);
+
+  auto cli = CommandLine::ParseArguments(argc, argv);
+  if (!cli) return 0;
+
+  auto infile = input_filename_or_default(cli);
+  auto config = YAML::LoadFile(infile);
+
+  auto mesh = Mesh(MeshOptionsImpl::from_yaml(infile));
+  auto device = torch::Device(mesh->options->device_str());
+  if (device.is_cuda()) {
+    std::cout << "Running on CUDA" << std::endl;
+  }
+  mesh->to(device);
+
+  auto modules = mesh->blocks.front()->named_modules();
+  auto thermo_y = std::dynamic_pointer_cast<kintera::ThermoYImpl>(
+      modules["hydro.eos.thermo"]);
+  TORCH_CHECK(thermo_y,
+              "[uranus_moist_cart] hydro.eos.thermo is required for moist EOS");
+
+  for (auto const& block : mesh->blocks) {
+    set_user_output_callback(block, thermo_y->options->species());
+  }
+
+  MeshVariables vars(mesh->blocks.size());
+  if (cli->restart_filename == nullptr) {
+    for (size_t i = 0; i < mesh->blocks.size(); ++i) {
+      initialize_block(mesh->blocks[i], vars[i], config, device);
+    }
+  }
+
+  double current_time = cli->restart_filename == nullptr
+                            ? mesh->initialize(vars)
+                            : mesh->initialize(vars, cli->restart_filename);
+  mesh->make_outputs(vars, current_time);
+
+  auto op_kinet = kintera::KineticsOptionsImpl::from_yaml(infile);
+  auto kinet = kintera::Kinetics(op_kinet);
+  kinet->to(device);
+
+  kintera::ThermoX thermo_x(thermo_y->options);
+  thermo_x->to(device);
+  int ny = static_cast<int>(thermo_y->options->species().size()) - 1;
+
+  int cycle = mesh->blocks.front()->cycle;
+  while (!mesh->blocks.front()->pintg->stop(cycle, current_time)) {
+    ++cycle;
+    mesh->set_cycle(cycle);
+
+    auto dt = mesh->max_time_step(vars);
+    mesh->print_cycle_info(vars, current_time, dt);
+
+    for (int stage = 0; stage < mesh->blocks.front()->pintg->stages.size();
+         ++stage) {
+      mesh->forward(vars, dt, stage);
+    }
+
+    for (size_t i = 0; i < vars.size(); ++i) {
+      auto& block_vars = vars[i];
+      auto peos = mesh->blocks[i]->phydro->peos;
+      auto& hydro_u = block_vars["hydro_u"];
+      auto& hydro_w = block_vars["hydro_w"];
+
+      auto temp = peos->compute("W->T", {hydro_w});
+      auto pres = hydro_w[IPR];
+      auto xfrac = thermo_y->compute("Y->X", {hydro_w.narrow(0, ICY, ny)});
+      auto conc = thermo_x->compute("TPX->V", {temp, pres, xfrac});
+      auto cp_vol = thermo_x->compute("TV->cp", {temp, conc});
+      auto conc_kinet = conc.slice(-1, 1, conc.size(-1));
+      auto [rate, rc_ddC, rc_ddT] = kinet->forward(temp, pres, conc_kinet);
+      auto jac =
+          kinet->jacobian(temp, conc_kinet, cp_vol, rate, rc_ddC, rc_ddT);
+      auto del_conc = kintera::evolve_implicit(rate, kinet->stoich, jac, dt);
+      std::vector<int64_t> view_shape(del_conc.dim(), 1);
+      view_shape[del_conc.dim() - 1] = -1;
+      auto del_rho =
+          del_conc / thermo_y->inv_mu.narrow(0, 1, ny).view(view_shape);
+      hydro_u.narrow(0, ICY, ny) += del_rho.permute({3, 0, 1, 2});
+    }
+
+    int redo = mesh->check_redo(vars);
+    if (redo > 0) {
+      cycle = mesh->blocks.front()->cycle;
+      continue;
+    }
+    if (redo < 0) break;
+
+    current_time += dt;
+    mesh->make_outputs(vars, current_time);
+  }
+
+  mesh->finalize(vars, current_time);
+  CommandLine::Destroy();
+  return 0;
+}
