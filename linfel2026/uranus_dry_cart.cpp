@@ -69,6 +69,7 @@ void initialize_block(MeshBlock block, Variables& vars,
   auto z0 = config["problem"]["z0"].as<double>();
   auto Tmin = config["problem"]["Tmin"].as<double>();
   auto perturb = config["problem"]["perturb"].as<double>();
+  auto random_seed = config["problem"]["random_seed"].as<int64_t>(1234);
   auto grav = -config["forcing"]["const-gravity"]["grav1"].as<double>();
   auto gamma = config["dynamics"]["equation-of-state"]["gammad"].as<double>();
   auto weight = config["dynamics"]["equation-of-state"]["weight"].as<double>();
@@ -91,7 +92,7 @@ void initialize_block(MeshBlock block, Variables& vars,
   // w[IDN] is density, w[IVX:IVZ] are velocities, and w[IPR] is pressure.
 
 	auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device);
-  torch::manual_seed(1234 + block->options->layout()->rank());
+  torch::manual_seed(random_seed + block->options->layout()->rank());
   auto eps = perturb * torch::randn({nc3, nc2, 1}, opts);
 
   auto T0_col = T0 * (1.0 + eps);

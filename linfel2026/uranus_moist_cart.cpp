@@ -397,6 +397,7 @@ void initialize_block(MeshBlock block, Variables& vars,
   auto z0 = config["problem"]["z0"].as<double>();
   auto Tmin = config["problem"]["Tmin"].as<double>();
   auto perturb = config["problem"]["perturb"].as<double>();
+  auto random_seed = config["problem"]["random_seed"].as<int64_t>(1234);
   auto xCH4 = config["problem"]["xCH4"].as<double>();
   auto init_rainout = config["problem"]["init_rainout"].as<bool>(false);
   auto init_T_tol = config["problem"]["init_T_tol"].as<double>();
@@ -470,7 +471,7 @@ void initialize_block(MeshBlock block, Variables& vars,
               " K, bottom P = ", pres_bot, " Pa");
 
   int64_t ncol = static_cast<int64_t>(nc3) * nc2;
-  torch::manual_seed(1234 + block->options->layout()->rank());
+  torch::manual_seed(random_seed + block->options->layout()->rank());
   auto eps = perturb * torch::randn({ncol}, opts);
 
   auto temp = temp_bg[il] * (1. + eps);
