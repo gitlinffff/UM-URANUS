@@ -1,0 +1,192 @@
+reference-state:
+  # Source pattern: UM-JUPITER Jupiter CRM moist config
+  Tref: 0.    # Tref is in denominator, is this valid???
+  Pref: 1.e5
+
+species:  # `dry`, `CH4`, `H2S` vapor definitions adapted from Uranus draft + Jupiter moist species layout.
+  - name: dry
+    composition: {H: 1.5, He: 0.15}
+    cv_R: 2.5
+
+  - name: CH4
+    composition: {C: 1, H: 4}
+    cv_R: 2.5
+    u0_R: 0.
+
+  - name: CH4(l)
+    # Approximate methane condensate parameters; pattern supported by kintera `ch4_ideal`.
+    composition: {C: 1, H: 4}
+    cv_R: 5.5
+    u0_R: -1022.
+
+  - name: CH4(l,p)
+    # Approximate methane precipitate parameters; no direct local Uranus CH4 example exists.
+    composition: {C: 1, H: 4}
+    cv_R: 5.5
+    u0_R: -1022.
+
+#  - name: H2S
+#    composition: {H: 2, S: 1}
+#    cv_R: 2.5
+#    u0_R: 0.
+#
+#  - name: H2S(l)
+#    # Source: snapy_linfel/examples/uranus.yaml
+#    composition: {H: 2, S: 1}
+#    cv_R: 5.5
+#    u0_R: -1284.6
+#
+#  - name: H2S(l,p)
+#    # Source: snapy_linfel/examples/uranus.yaml
+#    composition: {H: 2, S: 1}
+#    cv_R: 5.5
+#    u0_R: -1284.6
+
+geometry:
+  type: cartesian
+
+  bounds:
+    x1min: 25108.e3
+    x1max: 25362.e3
+    x2min: 0.
+    x2max: 20000.e3
+    x3min: -10000.e3
+    x3max: 10000.e3
+
+  cells:
+    nx1: 32
+    nx2: 64
+    nx3: 64
+    nghost: 3
+
+distribute:
+  layout: slab
+  nb2: 1
+  nb3: 1
+  blocks_per_process: 1
+  verbose: false
+
+dynamics:
+  equation-of-state:
+    # `ideal-moist` structure adapted from UM-JUPITER moist CRM config.
+    type: ideal-moist
+    density-floor: 1.e-10
+    pressure-floor: 1.e-10
+    tracer-floor: 1.e-10
+    limiter: true  # species are forced nonnegative in the EOS layer
+    max-iter: 20
+    ftol: 1.e-6
+
+  reconstruct:
+    vertical: {type: weno5, scale: false, shock: false}
+    horizontal: {type: weno5, scale: false, shock: false}
+
+  riemann-solver:
+    type: lmars
+
+boundary-condition:
+  external:
+    x1-inner: reflecting
+    x1-outer: reflecting
+    x2-inner: periodic
+    x2-outer: periodic
+    x3-inner: reflecting
+    x3-outer: reflecting
+
+integration:
+  type: rk3
+  cfl: 0.9
+  implicit-scheme: 1
+  nlim: -1
+  tlim: 2.8e10
+  ncycle_out: 50
+
+outputs:
+  # Jupiter moist-output pattern, with Uranus draft cadence.
+  - type: restart
+    dt: 200.E5
+  - type: netcdf
+    variables: [prim, uov]
+    dt: 5.E5
+  - type: netcdf
+    variables: [thermo, path]
+    dt: 5.E5
+
+forcing:
+  # Source: linfel2026/ura_dry.yaml
+  const-gravity:
+    grav1: -9.01
+
+  coriolis:
+    type: xyz
+    profile: cartesian-sine-plane
+    planet_omega: 1.01e-4
+    radius: 25362.e3
+
+  top-cool:
+    flux: -100.
+    depth: 5
+
+  bot-heat:
+    flux: 100
+    depth: 5
+
+sedimentation:
+  # H2S values from snapy_linfel/examples/uranus.yaml; CH4 values adapted by analogy.
+  radius:
+    CH4(l,p): 1.0e-10
+#    H2S(l,p): 1.0e-10
+
+  density:
+    CH4(l,p): 439.
+#    H2S(l,p): 1000.
+
+  const-vsed:
+    CH4(l,p): -20.0
+#    H2S(l,p): -20.0
+
+reactions:
+  # Reaction structure follows UM-JUPITER moist CRM; formulas come from kintera vapor functions.
+  - equation: CH4 => CH4(l)
+    type: nucleation
+    rate-constant: {formula: ch4_ideal}
+
+  - equation: CH4(l) => CH4(l,p)
+    type: coagulation
+    rate-constant: {A: 1.e-4, b: 0, Ea_R: 0.} # Nothing to do with Arrhenius, just
+                                              # borrow the formula to pass constant A into the model.
+                                              # 1/A is the timescale of coagulation (2.78 h) 
+
+  - equation: CH4(l,p) => CH4
+    # `vm` is approximate for CH4; diffusion/diameter pattern copied from Jupiter CRM evaporation blocks.
+    type: evaporation
+    rate-constant: {formula: ch4_ideal, diff_c: 0.2e-4, diff_T: 0., diff_P: 0., vm: 3.64e-5, diameter: 1.e-3}
+
+#  - equation: H2S => H2S(l)
+#    # Source formula and H2S condensation pattern: snapy_linfel/examples/uranus.yaml
+#    type: nucleation
+#    rate-constant: {formula: h2s_ideal}
+#
+#  - equation: H2S(l) => H2S(l,p)
+#    type: coagulation
+#    rate-constant: {A: 1.e-4, b: 0, Ea_R: 0.}
+#
+#  - equation: H2S(l,p) => H2S
+#    type: evaporation
+#    rate-constant: {formula: h2s_ideal, diff_c: 0.2e-4, diff_T: 0., diff_P: 0., vm: 18.e-6, diameter: 1.e-3}
+
+problem:
+  # `P0/T0/z0/Tmin/perturb` source: linfel2026/ura_dry.yaml; `xH2S` source: snapy_linfel/examples/uranus.yaml.
+  # `xCH4` is the fixed bottom-boundary methane vapor mole fraction used by
+  # the shooting initializer.
+  P0: 1.e5
+  T0: 76.
+  z0: 25362.e3
+  Tmin: 50.
+  perturb: 1.e-4
+  xCH4: 0.04
+  init_rainout: false
+  init_T_tol: 0.01
+  init_logP_tol: 0.01
+  max_init_iter: 100
+#  xH2S: 8.e-4
