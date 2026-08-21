@@ -63,72 +63,73 @@ void register_user_output(MeshBlock block, YAML::Node const& config) {
 }
 
 void initialize_block(MeshBlock block, Variables& vars,
-                      YAML::Node const& config, torch::Device const& device) {
-  auto T0 = config["problem"]["T0"].as<double>();
-  auto P0 = config["problem"]["P0"].as<double>();
-  auto z0 = config["problem"]["z0"].as<double>();
-  auto Tmin = config["problem"]["Tmin"].as<double>();
-  auto perturb = config["problem"]["perturb"].as<double>();
-  auto random_seed = config["problem"]["random_seed"].as<int64_t>(1234);
-  auto grav = -config["forcing"]["const-gravity"]["grav1"].as<double>();
-  auto gamma = config["dynamics"]["equation-of-state"]["gammad"].as<double>();
-  auto weight = config["dynamics"]["equation-of-state"]["weight"].as<double>();
+	                   YAML::Node const& config, torch::Device const& device) {
+	auto T0 = config["problem"]["T0"].as<double>();
+	auto P0 = config["problem"]["P0"].as<double>();
+	auto z0 = config["problem"]["z0"].as<double>();
+	auto Tmin = config["problem"]["Tmin"].as<double>();
+	auto perturb = config["problem"]["perturb"].as<double>();
+	auto random_seed = config["problem"]["random_seed"].as<int64_t>(1234);
+	auto grav = -config["forcing"]["const-gravity"]["grav1"].as<double>();
+	auto gamma = config["dynamics"]["equation-of-state"]["gammad"].as<double>();
+	auto weight = config["dynamics"]["equation-of-state"]["weight"].as<double>();
 
-  auto pcoord = block->pcoord;
-  auto rd = kintera::constants::Rgas / weight;
-  auto cp = gamma / (gamma - 1.0) * rd;
+	auto pcoord = block->pcoord;
+	auto rd = kintera::constants::Rgas / weight;
+	auto cp = gamma / (gamma - 1.0) * rd;
 
-  auto grids = torch::meshgrid({pcoord->x3v, pcoord->x2v, pcoord->x1v}, "ij");
-  auto x1v = grids[2];
+	auto grids = torch::meshgrid({pcoord->x3v, pcoord->x2v, pcoord->x1v}, "ij");
+	auto x1v = grids[2];
 
-  int nc3 = pcoord->options->nc3();
-  int nc2 = pcoord->options->nc2();
-  int nc1 = pcoord->options->nc1();
+	int nc3 = pcoord->options->nc3();
+	int nc2 = pcoord->options->nc2();
+	int nc1 = pcoord->options->nc1();
 
-  auto w = torch::zeros(
-      {5, nc3, nc2, nc1},
-      torch::TensorOptions().dtype(torch::kFloat64).device(device));
-  // order: IDN, IVX, IVY, IVZ, IPR
-  // w[IDN] is density, w[IVX:IVZ] are velocities, and w[IPR] is pressure.
+	auto w = torch::zeros(
+			{5, nc3, nc2, nc1},
+			torch::TensorOptions().dtype(torch::kFloat64).device(device));
+	// order: IDN, IVX, IVY, IVZ, IPR
+	// w[IDN] is density, w[IVX:IVZ] are velocities, and w[IPR] is pressure.
 
+	std::cout << "rng seed: " << random_seed << std::endl;
 	auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device);
-  torch::manual_seed(random_seed + block->options->layout()->rank());
-  auto eps = perturb * torch::randn({nc3, nc2, 1}, opts);
+	torch::manual_seed(random_seed + block->options->layout()->rank());
+	auto eps = perturb * torch::randn({nc3, nc2, 1}, opts);
 
-  auto T0_col = T0 * (1.0 + eps);
-  auto P0_col = P0 * (1.0 + eps);
+	auto T0_col = T0 * (1.0 + eps);
+	auto P0_col = P0 * (1.0 + eps);
 
-  auto temp_ad = T0_col - grav * (x1v - z0) / cp;
-  auto temp = torch::maximum(temp_ad, torch::full_like(temp_ad, Tmin));
+	auto temp_ad = T0_col - grav * (x1v - z0) / cp;
+	auto temp = torch::maximum(temp_ad, torch::full_like(temp_ad, Tmin));
 
-  torch::Tensor pres;
-  if (Tmin < T0) {
-    auto z_iso = cp * (T0_col - Tmin) / grav + z0;
-    auto pres_iso =
-        P0_col * torch::pow(torch::full_like(T0_col, Tmin) / T0_col, cp / rd);
-    auto pres_ad =
-        P0_col * torch::pow(torch::clamp_min(temp_ad, Tmin) / T0_col, cp / rd);
-    pres = torch::where(
-        temp_ad > Tmin, pres_ad,
-        pres_iso * torch::exp(-grav * (x1v - z_iso) / (rd * Tmin)));
-  } else {   // Entire profile is isothermal
-    pres = P0_col * torch::exp(-grav * (x1v - z0) / (rd * Tmin));
-  }
+	torch::Tensor pres;
+	if (Tmin < T0) {
+		auto z_iso = cp * (T0_col - Tmin) / grav + z0;
+		auto pres_iso =
+				P0_col * torch::pow(torch::full_like(T0_col, Tmin) / T0_col, cp / rd);
+		auto pres_ad =
+				P0_col * torch::pow(torch::clamp_min(temp_ad, Tmin) / T0_col, cp / rd);
+		pres = torch::where(
+				temp_ad > Tmin, pres_ad,
+				pres_iso * torch::exp(-grav * (x1v - z_iso) / (rd * Tmin)));
+	} else {   // Entire profile is isothermal
+		pres = P0_col * torch::exp(-grav * (x1v - z0) / (rd * Tmin));
+	}
 
-  w[IPR] = pres;
-  w[IDN] = pres / (rd * temp);
+	w[IPR] = pres;
+	w[IDN] = pres / (rd * temp);
 
-  vars["hydro_w"] = w;
+	vars["hydro_w"] = w;
 
-  if (block->pscalar->nvar() > 0) {
-    auto scalar_r = torch::zeros(
-        {block->pscalar->nvar(), nc3, nc2, nc1},
-        torch::TensorOptions().dtype(torch::kFloat64).device(device));
-    auto x1min = pcoord->x1v[0];
-    auto x1max = pcoord->x1v[-1];
-    scalar_r[0] = (1.0 - (x1v - x1min) / (x1max - x1min)).clamp(0.0, 1.0);
-    vars["scalar_r"] = scalar_r;
-  }
+	if (block->pscalar->nvar() > 0) {
+		auto scalar_r = torch::zeros(
+				{block->pscalar->nvar(), nc3, nc2, nc1},
+				torch::TensorOptions().dtype(torch::kFloat64).device(device));
+		auto x1min = pcoord->x1v[0];
+		auto x1max = pcoord->x1v[-1];
+		scalar_r[0] = (1.0 - (x1v - x1min) / (x1max - x1min)).clamp(0.0, 1.0);
+		vars["scalar_r"] = scalar_r;
+	}
 }
 
 }  // namespace

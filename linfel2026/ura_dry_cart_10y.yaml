@@ -91,3 +91,4 @@ problem:
   z0: 25362.e3
   Tmin: 50.
   perturb: 1.e-3   # magnitude of initial random perturbation
+  random_seed: 1234

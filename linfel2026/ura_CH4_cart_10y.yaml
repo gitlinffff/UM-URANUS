@@ -183,10 +183,11 @@ problem:
   T0: 76.
   z0: 25362.e3
   Tmin: 50.
-  perturb: 1.e-4
   xCH4: 0.04
   init_rainout: false
   init_T_tol: 0.01
   init_logP_tol: 0.01
   max_init_iter: 100
+  perturb: 1.e-4
+  random_seed: 1234
 #  xH2S: 8.e-4
